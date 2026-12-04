@@ -97,11 +97,19 @@ def serve(data, samples=None):
                 available=frame.is_file()
                 context = f'<p>Original frame — drag a rectangle around exactly one fish.</p><canvas id="frame" style="width:100%;touch-action:none"></canvas>' if available else '<p>Original frame unavailable; do not assign ambiguous crops.</p>'
                 body+=f'<article><p>Original proposal (may contain multiple fish)</p><img src="/crop/{key}">{context}<p>{esc(source)}</p><form method="post"><input type="hidden" name="box" id="box" value="{esc(json.dumps(coords)) if available else ''}"><label><input type="checkbox" name="confirmed" value="yes" required> I selected exactly one fish (required for identity or minnow)</label><input type="hidden" name="token" value="{token}"><input type="hidden" name="id" value="{key}"><label>Existing fish <select name="fish">'
-                body+='<option value="">Choose fish</option>'+''.join(f'<option value="{i}">{esc(n)}</option>' for i,n in fish)
+                with db(data) as c:
+                    from matching import suggest
+                    ranked=suggest(data,c,key)
+                if ranked:
+                    body+='<optgroup label="Suggested matches (experimental)">'+''.join(f'<option value="{i}">{esc(n)}</option>' for score,i,n,ref in ranked)+'</optgroup>'
+                body+='<option value="" selected>Choose fish</option>'+''.join(f'<option value="{i}">{esc(n)}</option>' for i,n in fish)
                 body+='</select></label><button name="action" value="match">Assign existing</button><br><input name="name" maxlength="80" placeholder="Optional new fish name"><button name="action" value="new">Register new fish</button><br>'
                 for action,label in [("minnow","Minnow"),("reject","Not a fish / bad crop"),("unsure","Review later")]:
                     body+=f'<button {"formnovalidate" if action!="minnow" else ""} name="action" value="{action}">{label}</button>'
-                body+='</form></article>'
+                body+='</form>'
+                if ranked:
+                    body+='<h3>Closest reference images</h3><p>Appearance ranking only — not a confidence score. Compare against your selected fish; the original proposal may contain multiple fish.</p><div style="display:flex;gap:12px;flex-wrap:wrap">'+''.join(f'<div><img class="ref" src="/crop/{ref}"><br>{esc(n)}</div>' for score,i,n,ref in ranked)+'</div>'
+                body+='</article>'
                 if available:
                     body+=f"""<script>
 const canvas=document.getElementById('frame'), ctx=canvas.getContext('2d'), img=new Image();
