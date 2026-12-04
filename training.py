@@ -51,7 +51,8 @@ def collect(samples,data,limit):
                     total+=1
     print(f"Collected {total} unverified proposals. These are not fish counts.")
 
-def serve(data):
+def serve(data, samples=None):
+    samples = (samples or data / "Samples").resolve()
     token=secrets.token_urlsafe(32)
     def esc(v): return html.escape(str(v),quote=True)
     class H(BaseHTTPRequestHandler):
@@ -66,6 +67,14 @@ def serve(data):
             self.wfile.write(body)
         def do_GET(self):
             path=urlsplit(self.path).path
+            if path.startswith("/frame/"):
+                key=path.split("/")[-1]
+                with db(data) as c:
+                    row=c.execute("SELECT source FROM candidates WHERE id=?",(key,)).fetchone()
+                if not row: return self.reply("Not found",code=404)
+                p=samples / Path(row[0]).name
+                if not p.is_file(): return self.reply("Not found",code=404)
+                return self.reply(p.read_bytes(),"image/jpeg")
             if path.startswith("/crop/"):
                 key=path.split("/")[-1]
                 if len(key)!=24 or any(x not in "0123456789abcdef" for x in key):
@@ -75,20 +84,36 @@ def serve(data):
                 return self.reply(p.read_bytes(),"image/jpeg")
             if path!="/": return self.reply("Not found",code=404)
             with db(data) as c:
-                row=c.execute("SELECT id,source FROM candidates WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
+                row=c.execute("SELECT id,source,box FROM candidates WHERE status='pending' ORDER BY rowid LIMIT 1").fetchone()
                 counts=dict(c.execute("SELECT status,count(*) FROM candidates GROUP BY status"))
                 fish=c.execute("SELECT id,name FROM fish ORDER BY id").fetchall()
                 refs={i:c.execute("SELECT id FROM candidates WHERE fish_id=? ORDER BY rowid DESC LIMIT 3",(i,)).fetchall() for i,n in fish}
             body="""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>PondLab Training</title><style>body{background:#102b30;color:#effaf7;font:17px system-ui;max-width:850px;margin:30px auto;padding:16px}img{max-width:100%;max-height:320px}button,select,input{padding:10px;margin:6px;font:inherit}article{background:#20434a;padding:12px;margin:10px 0;border-radius:12px}.ref{max-width:120px;max-height:90px}</style><h1>PondLab Training Center</h1><p>Experimental proposals — not AI-confirmed sightings.</p>"""
             body+="<p>"+esc(counts)+"</p>"
             if row:
-                key,source=row
-                body+=f'<article><img src="/crop/{key}"><p>{esc(source)}</p><form method="post"><input type="hidden" name="token" value="{token}"><input type="hidden" name="id" value="{key}"><label>Existing fish <select name="fish">'
+                key,source,box=row
+                coords=json.loads(box)
+                frame = samples / Path(source).name
+                available=frame.is_file()
+                context = f'<p>Original frame — drag a rectangle around exactly one fish.</p><canvas id="frame" style="width:100%;touch-action:none"></canvas>' if available else '<p>Original frame unavailable; do not assign ambiguous crops.</p>'
+                body+=f'<article><p>Original proposal (may contain multiple fish)</p><img src="/crop/{key}">{context}<p>{esc(source)}</p><form method="post"><input type="hidden" name="box" id="box"><label><input type="checkbox" name="confirmed" value="yes" required> I selected exactly one fish (required for identity or minnow)</label><input type="hidden" name="token" value="{token}"><input type="hidden" name="id" value="{key}"><label>Existing fish <select name="fish">'
                 body+='<option value="">Choose fish</option>'+''.join(f'<option value="{i}">{esc(n)}</option>' for i,n in fish)
                 body+='</select></label><button name="action" value="match">Assign existing</button><br><input name="name" maxlength="80" placeholder="Optional new fish name"><button name="action" value="new">Register new fish</button><br>'
                 for action,label in [("minnow","Minnow"),("reject","Not a fish / bad crop"),("unsure","Review later")]:
-                    body+=f'<button name="action" value="{action}">{label}</button>'
+                    body+=f'<button formnovalidate name="action" value="{action}">{label}</button>'
                 body+='</form></article>'
+                if available:
+                    body+=f"""<script>
+const canvas=document.getElementById('frame'), ctx=canvas.getContext('2d'), img=new Image();
+let box={json.dumps(coords)}, start=null;
+function draw(){{ctx.drawImage(img,0,0);ctx.strokeStyle='#00ff99';ctx.lineWidth=Math.max(4,canvas.width/250);ctx.strokeRect(box[0],box[1],box[2]-box[0],box[3]-box[1]);}}
+img.onload=()=>{{canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;draw();}};
+img.src='/frame/{key}';
+function point(e){{let r=canvas.getBoundingClientRect();return [Math.max(0,Math.min(canvas.width,Math.round((e.clientX-r.left)*canvas.width/r.width))),Math.max(0,Math.min(canvas.height,Math.round((e.clientY-r.top)*canvas.height/r.height)))];}}
+canvas.onpointerdown=e=>{{if(!img.complete||!img.naturalWidth)return;start=point(e);canvas.setPointerCapture(e.pointerId);}};
+canvas.onpointermove=e=>{{if(!start)return;let p=point(e);box=[Math.min(start[0],p[0]),Math.min(start[1],p[1]),Math.max(start[0],p[0]),Math.max(start[1],p[1])];draw();}};
+canvas.onpointerup=e=>{{if(!start)return;canvas.onpointermove(e);start=null;document.getElementById('box').value=JSON.stringify(box);}};
+</script>"""
             else: body+='<p>No pending proposals. Collect more samples.</p>'
             for i,n in fish:
                 body+=f'<article><strong>{esc(n)}</strong><br>'+''.join(f'<img class="ref" src="/crop/{k}"> ' for k, in refs[i])+'</article>'
@@ -105,6 +130,18 @@ def serve(data):
                     c.execute("BEGIN IMMEDIATE")
                     if not c.execute("SELECT 1 FROM candidates WHERE id=? AND status='pending'",(key,)).fetchone(): raise ValueError()
                     fish_id=None
+                    if action in ("new","match","minnow"):
+                        if get("confirmed")!="yes" or not get("box"): raise ValueError()
+                        import cv2
+                        source=c.execute("SELECT source FROM candidates WHERE id=?",(key,)).fetchone()[0]
+                        im=cv2.imread(str(samples / Path(source).name))
+                        if im is None: raise ValueError()
+                        x1,y1,x2,y2=json.loads(get("box"))
+                        h,w=im.shape[:2]
+                        if not all(type(v) is int for v in (x1,y1,x2,y2)) or not (0<=x1<x2<=w and 0<=y1<y2<=h) or min(x2-x1,y2-y1)<10: raise ValueError()
+                        if action=="match" and not c.execute("SELECT 1 FROM fish WHERE id=?",(int(get("fish")),)).fetchone(): raise ValueError()
+                        if not cv2.imwrite(str(data/"crops"/(key+".jpg")),im[y1:y2,x1:x2]): raise ValueError()
+                        c.execute("UPDATE candidates SET box=? WHERE id=?",(get("box"),key))
                     if action=="new":
                         name=get("name").strip()[:80]
                         fish_id=c.execute("INSERT INTO fish(name) VALUES(?)",(name or "Unnamed fish",)).lastrowid
@@ -130,5 +167,5 @@ def main():
     if a.command=="collect":
         if not a.samples or not a.samples.is_dir(): p.error("Provide --samples directory")
         collect(a.samples,a.data,a.limit)
-    else: serve(a.data)
+    else: serve(a.data,a.samples)
 if __name__=="__main__": main()
