@@ -96,11 +96,11 @@ def serve(data, samples=None):
                 frame = samples / Path(source).name
                 available=frame.is_file()
                 context = f'<p>Original frame — drag a rectangle around exactly one fish.</p><canvas id="frame" style="width:100%;touch-action:none"></canvas>' if available else '<p>Original frame unavailable; do not assign ambiguous crops.</p>'
-                body+=f'<article><p>Original proposal (may contain multiple fish)</p><img src="/crop/{key}">{context}<p>{esc(source)}</p><form method="post"><input type="hidden" name="box" id="box"><label><input type="checkbox" name="confirmed" value="yes" required> I selected exactly one fish (required for identity or minnow)</label><input type="hidden" name="token" value="{token}"><input type="hidden" name="id" value="{key}"><label>Existing fish <select name="fish">'
+                body+=f'<article><p>Original proposal (may contain multiple fish)</p><img src="/crop/{key}">{context}<p>{esc(source)}</p><form method="post"><input type="hidden" name="box" id="box" value="{esc(json.dumps(coords)) if available else ''}"><label><input type="checkbox" name="confirmed" value="yes" required> I selected exactly one fish (required for identity or minnow)</label><input type="hidden" name="token" value="{token}"><input type="hidden" name="id" value="{key}"><label>Existing fish <select name="fish">'
                 body+='<option value="">Choose fish</option>'+''.join(f'<option value="{i}">{esc(n)}</option>' for i,n in fish)
                 body+='</select></label><button name="action" value="match">Assign existing</button><br><input name="name" maxlength="80" placeholder="Optional new fish name"><button name="action" value="new">Register new fish</button><br>'
                 for action,label in [("minnow","Minnow"),("reject","Not a fish / bad crop"),("unsure","Review later")]:
-                    body+=f'<button formnovalidate name="action" value="{action}">{label}</button>'
+                    body+=f'<button {"formnovalidate" if action!="minnow" else ""} name="action" value="{action}">{label}</button>'
                 body+='</form></article>'
                 if available:
                     body+=f"""<script>
@@ -121,26 +121,28 @@ canvas.onpointerup=e=>{{if(!start)return;canvas.onpointermove(e);start=null;docu
         def do_POST(self):
             try:
                 length=int(self.headers.get("Content-Length","0"))
-                if not 0<length<8192: raise ValueError()
+                if not 0<length<8192: raise ValueError("Invalid form length.")
                 f=parse_qs(self.rfile.read(length).decode(),keep_blank_values=True)
                 get=lambda k:f.get(k,[""])[0]
-                if not secrets.compare_digest(get("token"),token): raise ValueError()
+                if not secrets.compare_digest(get("token"),token): raise ValueError("Page expired after server restart. Refresh and try again.")
                 key,action=get("id"),get("action")
                 with db(data) as c:
                     c.execute("BEGIN IMMEDIATE")
-                    if not c.execute("SELECT 1 FROM candidates WHERE id=? AND status='pending'",(key,)).fetchone(): raise ValueError()
+                    if not c.execute("SELECT 1 FROM candidates WHERE id=? AND status='pending'",(key,)).fetchone(): raise ValueError("This candidate was already reviewed. Refresh to continue.")
                     fish_id=None
                     if action in ("new","match","minnow"):
-                        if get("confirmed")!="yes" or not get("box"): raise ValueError()
+                        if get("confirmed")!="yes": raise ValueError("Check the single-fish confirmation box.")
+                        if not get("box"): raise ValueError("No selection available. Draw a rectangle around one fish.")
                         import cv2
                         source=c.execute("SELECT source FROM candidates WHERE id=?",(key,)).fetchone()[0]
                         im=cv2.imread(str(samples / Path(source).name))
-                        if im is None: raise ValueError()
+                        if im is None: raise ValueError("Original sample could not be opened.")
                         x1,y1,x2,y2=json.loads(get("box"))
                         h,w=im.shape[:2]
-                        if not all(type(v) is int for v in (x1,y1,x2,y2)) or not (0<=x1<x2<=w and 0<=y1<y2<=h) or min(x2-x1,y2-y1)<10: raise ValueError()
+                        if not all(type(v) is int for v in (x1,y1,x2,y2)) or not (0<=x1<x2<=w and 0<=y1<y2<=h) or min(x2-x1,y2-y1)<10: raise ValueError("Selection too small or outside the image. Redraw the box.")
+                        if action=="match" and not get("fish"): raise ValueError("Choose an existing fish from the list first.")
                         if action=="match" and not c.execute("SELECT 1 FROM fish WHERE id=?",(int(get("fish")),)).fetchone(): raise ValueError()
-                        if not cv2.imwrite(str(data/"crops"/(key+".jpg")),im[y1:y2,x1:x2]): raise ValueError()
+                        if not cv2.imwrite(str(data/"crops"/(key+".jpg")),im[y1:y2,x1:x2]): raise ValueError("Could not save corrected crop.")
                         c.execute("UPDATE candidates SET box=? WHERE id=?",(get("box"),key))
                     if action=="new":
                         name=get("name").strip()[:80]
@@ -152,7 +154,8 @@ canvas.onpointerup=e=>{{if(!start)return;canvas.onpointermove(e);start=null;docu
                     elif action not in ("minnow","reject","unsure"): raise ValueError()
                     c.execute("UPDATE candidates SET status=?,fish_id=? WHERE id=?",("verified" if fish_id else action,fish_id,key))
                 self.send_response(303);self.send_header("Location","/");self.end_headers()
-            except (ValueError,sqlite3.Error): self.reply("Invalid review. Return to the dashboard.",code=400)
+            except (ValueError,sqlite3.Error,TypeError) as e:
+                self.reply("<h2>Review not saved</h2><p>"+esc(str(e) or "Invalid review selection")+"</p><p><a href='/'>Return to dashboard</a></p>",code=400)
     print("Training Center: http://127.0.0.1:8766",flush=True)
     ThreadingHTTPServer(("127.0.0.1",8766),H).serve_forever()
 
